@@ -1,2 +1,13 @@
-YªçŠx³¬uç%j·Â+ar‰ì¶ë•ë_¢ºŞjË"‚v›•ëÚ®&›•ëÈÓXZÙH[™Z[İ]]‹ØZ[
-‹Â‹Ûİ]Â‹ØÛXZÙKXZ[J‹Â‹Ü™[X\ÙKÂŠ‹™^BÓXZÙQš[\ËÂÓXZÙPØXÚKÕ\İ\İš[K˜ÛXZÙB˜ÛXZÙWÚ[œİ[˜ÛXZÙB˜ÛÛ\[WØÛÛ[X[™ËšœÛÛ‚‚ˆÈš\İX[İY[ÈÈTÕÈİ]]‹ËœËÂŠ‹›Øš‚Š‹œ‚Š‹š[ÂŠ‹šY‚Š‹œÚŠ‹œİ[ÂŠ‹\Ù\‚‚ˆÈØØ[ÓXZÙHÛÛ™šYİ\˜][Û‚ÓXZÙU\Ù\”™\Ù]ËšœÛÛ‚
+# CMake and local build output
+/build*/
+/out/
+/CMakeFiles/
+/CMakeCache.txt
+/cmake_install.cmake
+/CTestTestfile.cmake
+/Testing/
+
+# Visual Studio user files
+.vs/
+*.user
+*.suo

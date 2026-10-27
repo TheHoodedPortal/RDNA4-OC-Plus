@@ -12,13 +12,13 @@ target_compile_definitions(RDNA4OCPlus PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_M
 if(RDNA_ENABLE_HOVER_EXPERIMENT)
   target_compile_definitions(RDNA4OCPlus PRIVATE RDNA_ENABLE_HOVER_EXPERIMENT=1)
 endif()
-target_link_libraries(RDNA4OCPlus PRIVATE d2d1 dwrite dwmapi ole32 setupapi shell32)
+target_link_libraries(RDNA4OCPlus PRIVATE d2d1 dwrite dwmapi ole32 setupapi shell32 advapi32)
 
 enable_testing()
 add_executable(RDNA4CoreTests tests/core_tests.cpp src/hardware.cpp)
 target_compile_features(RDNA4CoreTests PRIVATE cxx_std_20)
 target_compile_definitions(RDNA4CoreTests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
-target_link_libraries(RDNA4CoreTests PRIVATE setupapi)
+target_link_libraries(RDNA4CoreTests PRIVATE setupapi ole32 advapi32)
 add_test(NAME RDNA4CoreTests COMMAND RDNA4CoreTests)
 
 # Avoid a separate Visual C++ runtime redistributable for this small native

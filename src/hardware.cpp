@@ -3,6 +3,8 @@
 #include <setupapi.h>
 #include <devpkey.h>
 #include <devguid.h>
+#include <sddl.h>
+#include <objbase.h>
 #include "hardware.hpp"
 
 #include <algorithm>
@@ -34,6 +36,8 @@ constexpr std::uint32_t kGetMaxDpmFreq = 0x1E;
 constexpr std::uint32_t kSetSoftMinByFreq = 0x19;
 constexpr std::uint32_t kSetSoftMaxByFreq = 0x1A;
 std::mutex g_mailboxMutex;
+// ADLX initialization and termination are process-wide; do not overlap sessions.
+std::mutex g_adlxMutex;
 
 std::wstring Number(std::uint64_t value) { return std::to_wstring(value); }
 std::wstring Hex(std::uint32_t value, unsigned digits = 2) {
@@ -59,7 +63,7 @@ std::string HexNarrow(std::uint64_t value) {
     return Narrow(text);
 }
 
-struct PciLocation { unsigned bus{}, device{}, function{}; };
+struct PciLocation { unsigned bus{}, device{}, function{}, deviceId{}; std::wstring instanceId; };
 
 PciLocation ParseLocation(const std::wstring& text) {
     const wchar_t* current = text.c_str();
@@ -81,13 +85,15 @@ PciLocation FindAmdLocation() {
     if (set == INVALID_HANDLE_VALUE) throw std::runtime_error("Could not enumerate display adapters.");
     struct DestroySet { HDEVINFO value; ~DestroySet() { SetupDiDestroyDeviceInfoList(value); } } cleanup{ set };
 
-    std::optional<PciLocation> firstAmd, preferred;
+    std::optional<PciLocation> firstAmd;
+    unsigned amdCount = 0;
     SP_DEVINFO_DATA device{};
     device.cbSize = sizeof(device);
     for (DWORD index = 0; SetupDiEnumDeviceInfo(set, index, &device); ++index) {
         std::array<wchar_t, 512> instance{};
         if (!SetupDiGetDeviceInstanceIdW(set, &device, instance.data(), static_cast<DWORD>(instance.size()), nullptr)) continue;
         if (wcsstr(instance.data(), L"VEN_1002") == nullptr) continue;
+        ++amdCount;
         // Read the location string using the required-buffer-size query first.
         std::wstring locationText;
         DEVPROPTYPE type{};
@@ -99,20 +105,28 @@ PciLocation FindAmdLocation() {
             reinterpret_cast<PBYTE>(buffer.data()), bytes, nullptr, 0)) continue;
         locationText.assign(buffer.data());
         try {
-            const PciLocation parsed = ParseLocation(locationText);
+            PciLocation parsed = ParseLocation(locationText);
+            if (parsed.bus > 255 || parsed.device > 31 || parsed.function > 7) continue;
+            const wchar_t* deviceId = wcsstr(instance.data(), L"DEV_");
+            if (!deviceId || wcslen(deviceId + 4) < 4) continue;
+            wchar_t id[5]{}; wcsncpy_s(id, deviceId + 4, 4);
+            wchar_t* end{}; const auto parsedId = wcstoul(id, &end, 16);
+            if (!end || *end || parsedId > 0xffff) continue;
+            parsed.deviceId = static_cast<unsigned>(parsedId);
+            parsed.instanceId = instance.data();
             if (!firstAmd) firstAmd = parsed;
-            std::array<wchar_t, 512> name{};
-            if (SetupDiGetDevicePropertyW(set, &device, &DEVPKEY_Device_FriendlyName, &type,
-                reinterpret_cast<PBYTE>(name.data()), static_cast<DWORD>(name.size() * sizeof(wchar_t)), nullptr, 0) &&
-                wcsstr(name.data(), L"9070") != nullptr) preferred = parsed;
         } catch (...) {}
     }
-    if (preferred) return *preferred;
-    if (firstAmd) return *firstAmd;
+    if (amdCount != 1) throw std::runtime_error("SMU access requires exactly one AMD display adapter; GPU identity cannot be confirmed on this system.");
+    if (firstAmd) {
+        if (firstAmd->deviceId != 0x7550 && firstAmd->deviceId != 0x7590)
+            throw std::runtime_error("The AMD GPU PCI device ID is not in the supported RDNA 4 allowlist (7550, 7590).");
+        return *firstAmd;
+    }
     throw std::runtime_error("Windows did not return a usable PCI location for an enabled AMD display adapter.");
 }
 
-std::uint64_t FindEcamBase() {
+std::uint64_t FindEcamBase(unsigned bus) {
     constexpr DWORD kAcpi = 0x41435049; // ACPI
     constexpr DWORD kMcfg = 0x4746434D; // MCFG
     const DWORD size = GetSystemFirmwareTable(kAcpi, kMcfg, nullptr, 0);
@@ -120,12 +134,7 @@ std::uint64_t FindEcamBase() {
     std::vector<std::uint8_t> table(size);
     if (GetSystemFirmwareTable(kAcpi, kMcfg, table.data(), size) != size)
         throw std::runtime_error("Could not read the ACPI MCFG table.");
-    std::uint64_t base{};
-    std::uint16_t segment{};
-    memcpy(&base, table.data() + 44, sizeof(base));
-    memcpy(&segment, table.data() + 52, sizeof(segment));
-    if (base == 0 || segment != 0) throw std::runtime_error("No usable PCI segment-0 MCFG entry is available.");
-    return base;
+    return FindEcamBaseInTable(table, bus);
 }
 
 template<typename Fn>
@@ -183,18 +192,20 @@ std::wstring Wide(const char* text) {
 class AdlxSession {
 public:
     using QueryVersionFn = Result(__cdecl*)(std::uint64_t*);
-    using InitializeFn = Result(__cdecl*)(std::uint64_t, void**);
+    using InitializeFn = Result(__cdecl*)(std::uint64_t, void**, void**);
+    using InitializeLegacyFn = Result(__cdecl*)(std::uint64_t, void**);
     using TerminateFn = Result(__cdecl*)();
 
     AdlxSession() {
-        module_ = LoadLibraryW(L"amdadlx64.dll");
-        if (!module_) throw std::runtime_error("Could not load amdadlx64.dll from the AMD driver installation.");
+        module_ = LoadLibraryExW(L"amdadlx64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!module_) throw std::runtime_error("Could not load amdadlx64.dll from the Windows system directory (error " + std::to_string(GetLastError()) + ").");
         try {
             auto queryVersion = Export<QueryVersionFn>(module_, "ADLXQueryFullVersion");
-            initialize_ = Export<InitializeFn>(module_, "ADLXInitialize");
+            initialize_ = reinterpret_cast<InitializeFn>(GetProcAddress(module_, "ADLXInitialize2"));
             terminate_ = Export<TerminateFn>(module_, "ADLXTerminate");
             AdlxRequire(queryVersion(&version_), L"ADLX version query");
-            AdlxRequire(initialize_(version_, &system_), L"ADLX initialization");
+            if (initialize_) AdlxRequire(initialize_(version_, &system_, &mapping_), L"ADLX initialization");
+            else AdlxRequire(Export<InitializeLegacyFn>(module_, "ADLXInitialize")(version_, &system_), L"ADLX initialization");
             initialized_ = true;
             OpenInterfaces();
         } catch (...) { Close(); throw; }
@@ -221,20 +232,25 @@ public:
     }
     void ApplyFanRequest(const FanRequest& request) const { ApplyFan(request); }
     void ResetFanDefaults() const { ResetFanToDefault(); }
+    const PciLocation& Location() const { return location_; }
 
 private:
+    std::unique_lock<std::mutex> sessionLock_{g_adlxMutex};
     HMODULE module_{};
     InitializeFn initialize_{};
     TerminateFn terminate_{};
     bool initialized_{};
     std::uint64_t version_{};
     void* system_{};
+    void* mapping_{}; // ADLX-owned singleton
     void *gpus_{}, *gpu_{}, *tuning_{}, *manualGfx_{}, *manualVram_{}, *manualFan_{}, *manualPower_{}, *gfx_{}, *vram_{}, *power_{};
     std::wstring gpuName_;
+    PciLocation location_;
 
     void OpenInterfaces() {
         AdlxRequire(Method<GetGpusFn>(system_, 1)(system_, &gpus_), L"ADLX GPU enumeration");
         const auto count = Method<SizeFn>(gpus_, 3)(gpus_);
+        if (count != 1) throw std::runtime_error("ADLX access requires exactly one AMD GPU; multi-GPU identity matching is unavailable.");
         for (std::uint32_t i = 0; i < count; ++i) {
             void* candidate{};
             AdlxRequire(Method<AtFn>(gpus_, 11)(gpus_, i, &candidate), L"ADLX GPU lookup");
@@ -247,6 +263,21 @@ private:
             } else AdlxRelease(candidate);
         }
         if (!gpu_) throw std::runtime_error("ADLX did not find an AMD GPU.");
+        const auto location = FindAmdLocation();
+        location_ = location;
+        if (mapping_) {
+            using BdfFn = Result(__stdcall*)(void*, void*, int*, int*, int*);
+            int bus{}, device{}, function{};
+            AdlxRequire(Method<BdfFn>(mapping_, 2)(mapping_, gpu_, &bus, &device, &function), L"ADLX PCI identity");
+            if (bus != static_cast<int>(location.bus) || device != static_cast<int>(location.device) || function != static_cast<int>(location.function))
+                throw std::runtime_error("ADLX and Windows selected different PCI adapters; hardware access is blocked.");
+        } else {
+            const char* pnp{};
+            AdlxRequire(Method<NameFn>(gpu_, 9)(gpu_, &pnp), L"ADLX PNP identity");
+            const auto identity = Wide(pnp);
+            if (!pnp || !*pnp || _wcsicmp(identity.c_str(), location.instanceId.c_str()) != 0)
+                throw std::runtime_error("The installed ADLX runtime cannot confirm this GPU's PCI identity. ADLX PNP: " + Narrow(identity) + "; Windows instance: " + Narrow(location.instanceId));
+        }
         AdlxRequire(Method<TuningFn>(system_, 8)(system_, &tuning_), L"ADLX tuning service");
         AdlxRequire(Method<ManualFn>(tuning_, 14)(tuning_, gpu_, &manualGfx_), L"manual GFX tuning service");
         AdlxRequire(Method<ManualFn>(tuning_, 15)(tuning_, gpu_, &manualVram_), L"manual VRAM tuning service");
@@ -293,9 +324,11 @@ private:
         } else fan.available = false;
         std::uint8_t supported{};
         if (Method<GetBoolFn>(manualFan_, 8)(manualFan_, &supported) == 0 && supported) {
-            fan.zeroRpmSupported = true;
             std::uint8_t value{};
-            if (Method<GetBoolFn>(manualFan_, 9)(manualFan_, &value) == 0) fan.zeroRpm = value != 0;
+            if (Method<GetBoolFn>(manualFan_, 9)(manualFan_, &value) == 0) {
+                fan.zeroRpmSupported = true;
+                fan.zeroRpm = value != 0;
+            }
         }
         supported = 0;
         if (Method<GetBoolFn>(manualFan_, 15)(manualFan_, &supported) == 0 && supported) {
@@ -442,7 +475,7 @@ private:
         if (!object) throw std::runtime_error("The ADLX control interface is unavailable.");
         const wchar_t* name = label;
         AdlxRequire(Method<SetIntFn>(object, method)(object, *value), name);
-        results.emplace_back(std::wstring(label) + L" " + Number(static_cast<unsigned>(*value)) + L" [ADLX OK]");
+        results.emplace_back(std::wstring(label) + L" " + std::to_wstring(*value) + L" [ADLX OK]");
     }
     std::wstring VersionText() const {
         return Number((version_ >> 48) & 0xffff) + L"." + Number((version_ >> 32) & 0xffff) + L"." +
@@ -472,19 +505,23 @@ public:
 
     static SmuTransport Connect() {
         SmuTransport transport;
-        const auto helper = ExtractInpOut();
-        transport.library_ = LoadLibraryW(helper.c_str());
+        // Confirm the ADLX-to-PCI mapping before loading a privileged helper or accessing SMN.
+        PciLocation location;
+        { AdlxSession identity; location = identity.Location(); }
+        const auto helper = transport.ExtractInpOut();
+        transport.library_ = LoadLibraryExW(helper.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!transport.library_) throw std::runtime_error("Could not load the embedded InpOut helper (Windows error " + std::to_string(GetLastError()) + ").");
         const auto open = Export<IsOpenFn>(transport.library_, "IsInpOutDriverOpen");
         transport.read_ = Export<ReadPhysicalFn>(transport.library_, "GetPhysLong");
         transport.write_ = Export<WritePhysicalFn>(transport.library_, "SetPhysLong");
         if (!open()) throw std::runtime_error("The direct-access helper did not start. Run as administrator and check whether Windows Core Isolation blocked its driver.");
 
-        const auto location = FindAmdLocation();
-        transport.config_ = FindEcamBase() + (static_cast<std::uint64_t>(location.bus) << 20) +
+        transport.config_ = FindEcamBase(location.bus) + (static_cast<std::uint64_t>(location.bus) << 20) +
             (static_cast<std::uint64_t>(location.device) << 15) + (static_cast<std::uint64_t>(location.function) << 12);
-        const auto vendor = transport.ReadPhysical(transport.config_) & 0xffff;
-        if (vendor != 0x1002) throw std::runtime_error("The selected PCI location is not an AMD GPU (vendor 0x" + HexNarrow(vendor, 4) + ").");
+        const auto pciId = transport.ReadPhysical(transport.config_);
+        const auto vendor = pciId & 0xffff, deviceId = pciId >> 16;
+        if (vendor != 0x1002 || deviceId != location.deviceId)
+            throw std::runtime_error("PCI identity does not match the selected RDNA 4 adapter; SMU access is blocked.");
         transport.mmio_ = transport.FindMmioBar();
         if (!transport.mmio_) throw std::runtime_error("No non-prefetchable AMD GPU MMIO BAR was found.");
         const bool pcie = transport.ProbePcieSmn(0xE0, 0xE4);
@@ -500,13 +537,17 @@ public:
     SmuTransport(SmuTransport&& other) noexcept { *this = std::move(other); }
     SmuTransport& operator=(SmuTransport&& other) noexcept {
         if (this != &other) {
-            if (library_) FreeLibrary(library_);
-            library_ = std::exchange(other.library_, nullptr); read_ = other.read_; write_ = other.write_;
+            Cleanup();
+            library_ = std::exchange(other.library_, nullptr);
+            helperFile_ = std::exchange(other.helperFile_, INVALID_HANDLE_VALUE);
+            helperPath_ = std::move(other.helperPath_); other.helperPath_.clear();
+            helperDirectory_ = std::move(other.helperDirectory_); other.helperDirectory_.clear();
+            read_ = other.read_; write_ = other.write_;
             config_ = other.config_; mmio_ = other.mmio_; smnIndex_ = other.smnIndex_; smnData_ = other.smnData_; backend_ = std::move(other.backend_);
         }
         return *this;
     }
-    ~SmuTransport() { if (library_) FreeLibrary(library_); }
+    ~SmuTransport() { Cleanup(); }
 
     SmuSnapshot Readback() const {
         const std::uint32_t version = Send(kGetSmuVersion, 0);
@@ -516,55 +557,35 @@ public:
     }
 
     std::vector<std::wstring> Apply(const std::vector<ClockRequest>& requests) const {
-        for (const auto& request : requests) {
-            if (request.domain != ClockDomain::Gfx && request.domain != ClockDomain::Fclk && request.domain != ClockDomain::Soc)
-            throw std::runtime_error("This GUI does not control the " + Narrow(DomainName(request.domain)) + " domain.");
-        }
-        const auto snapshot = Readback();
-        std::vector<std::wstring> result;
-        for (const auto& request : requests) {
-            if (!request.minimum && !request.maximum && !request.releaseMaximum) continue;
-            ClockLimits limits{};
-            if (request.domain == ClockDomain::Gfx) limits = snapshot.gfx;
-            else if (request.domain == ClockDomain::Fclk) limits = snapshot.fclk;
-            else limits = snapshot.soc;
-            ValidateClockRequest(request, limits);
-            if (request.releaseMaximum) {
-                Send(kSetSoftMaxByFreq, Pack(request.domain, 0xffff));
-                result.push_back(DomainName(request.domain) + L" soft maximum automatic [SMU OK]");
-            } else if (request.maximum) {
-                const int wireMaximum = *request.maximum + (request.domain == ClockDomain::Fclk ? 1 : 0);
-                Send(kSetSoftMaxByFreq, Pack(request.domain, wireMaximum));
-                result.push_back(DomainName(request.domain) + L" max " + Number(*request.maximum) + L" MHz [SMU OK]");
-            }
-            if (request.minimum) {
-                Send(kSetSoftMinByFreq, Pack(request.domain, *request.minimum));
-                result.push_back(DomainName(request.domain) + L" min " + Number(*request.minimum) + L" MHz [SMU OK]");
-            }
-        }
-        if (result.empty()) result.emplace_back(L"No enabled clock ranges to apply.");
-        return result;
+        return ApplyClockRequests(Readback(), requests, [this](ClockDomain domain, bool maximum, int frequency) {
+            Send(maximum ? kSetSoftMaxByFreq : kSetSoftMinByFreq, Pack(domain, frequency));
+        });
     }
 
     std::vector<std::wstring> RestoreAll() const {
-        std::vector<std::wstring> result;
-        for (auto domain : { ClockDomain::Gfx,ClockDomain::Fclk,ClockDomain::Soc }) {
-            Send(kSetSoftMaxByFreq, Pack(domain, 0xffff));
-            Send(kSetSoftMinByFreq, Pack(domain, 0));
-            result.push_back(DomainName(domain) + L" automatic [SMU OK]");
-        }
-        return result;
+        return ResetClockDomains(Readback(), [this](ClockDomain domain, bool maximum, int frequency) {
+            Send(maximum ? kSetSoftMaxByFreq : kSetSoftMinByFreq, Pack(domain, frequency));
+        });
     }
 
 private:
     HMODULE library_{};
+    HANDLE helperFile_{ INVALID_HANDLE_VALUE };
+    std::filesystem::path helperPath_, helperDirectory_;
+    void Cleanup() noexcept {
+        if (library_) { FreeLibrary(library_); library_ = nullptr; }
+        if (helperFile_ != INVALID_HANDLE_VALUE) { CloseHandle(helperFile_); helperFile_ = INVALID_HANDLE_VALUE; }
+        if (!helperPath_.empty()) DeleteFileW(helperPath_.c_str());
+        if (!helperDirectory_.empty()) RemoveDirectoryW(helperDirectory_.c_str());
+        helperPath_.clear(); helperDirectory_.clear();
+    }
     ReadPhysicalFn read_{};
     WritePhysicalFn write_{};
     std::uint64_t config_{}, mmio_{};
     std::uint32_t smnIndex_{}, smnData_{};
     std::wstring backend_;
 
-    static std::filesystem::path ExtractInpOut() {
+    std::filesystem::path ExtractInpOut() {
         HMODULE exe = GetModuleHandleW(nullptr);
         HRSRC resource = FindResourceW(exe, MAKEINTRESOURCEW(kInpOutResource), RT_RCDATA);
         if (!resource) throw std::runtime_error("The embedded direct-access helper is missing from this build.");
@@ -574,17 +595,40 @@ private:
         if (!loaded) throw std::runtime_error("Could not load the embedded direct-access helper resource.");
         const void* data = LockResource(loaded);
         if (!data) throw std::runtime_error("Could not lock the embedded direct-access helper resource.");
-        wchar_t temp[MAX_PATH]{};
-        const DWORD length = GetTempPathW(MAX_PATH, temp);
-        if (length == 0 || length >= MAX_PATH) throw std::runtime_error("Could not locate the Windows temporary directory.");
-        const auto directory = std::filesystem::path(temp) / L"RDNA4-Clock-Control";
-        std::filesystem::create_directories(directory);
-        const auto path = directory / L"inpoutx64.dll";
-        std::ofstream file(path, std::ios::binary | std::ios::trunc);
-        if (!file) throw std::runtime_error("Could not extract the embedded direct-access helper.");
-        file.write(static_cast<const char*>(data), size);
-        if (!file) throw std::runtime_error("Could not write the extracted direct-access helper.");
-        return path;
+        // System32 is protected from unprivileged replacement. Use a fresh,
+        // restricted directory and never follow a pre-existing helper path.
+        wchar_t system[MAX_PATH]{};
+        const UINT length = GetSystemDirectoryW(system, MAX_PATH);
+        if (!length || length >= MAX_PATH) throw std::runtime_error("Could not locate the system directory.");
+        GUID guid{}; wchar_t name[40]{};
+        if (FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(guid, name, 40))
+            throw std::runtime_error("Could not generate a unique helper directory.");
+        PSECURITY_DESCRIPTOR descriptor{};
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", SDDL_REVISION_1, &descriptor, nullptr))
+            throw std::runtime_error("Could not create helper directory security settings.");
+        SECURITY_ATTRIBUTES attributes{ sizeof(attributes), descriptor, FALSE };
+        const auto directory = std::filesystem::path(system) / (std::wstring(L"RDNA4OC-") + name);
+        const BOOL created = CreateDirectoryW(directory.c_str(), &attributes);
+        LocalFree(descriptor);
+        if (!created) throw std::runtime_error("Could not create a protected helper directory.");
+        helperDirectory_ = directory;
+        helperPath_ = directory / L"inpoutx64.dll";
+        HANDLE output = CreateFileW(helperPath_.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (output == INVALID_HANDLE_VALUE) throw std::runtime_error("Could not exclusively create the embedded helper.");
+        DWORD written{};
+        const BOOL ok = WriteFile(output, data, size, &written, nullptr);
+        CloseHandle(output);
+        if (!ok || written != size) throw std::runtime_error("Could not write the embedded helper completely.");
+        // Deny write/delete sharing from verification through LoadLibrary and use.
+        helperFile_ = CreateFileW(helperPath_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (helperFile_ == INVALID_HANDLE_VALUE) throw std::runtime_error("Could not lock the extracted helper.");
+        LARGE_INTEGER fileSize{};
+        std::vector<std::uint8_t> contents(size); DWORD read{};
+        if (!GetFileSizeEx(helperFile_, &fileSize) || fileSize.QuadPart != size ||
+            !ReadFile(helperFile_, contents.data(), size, &read, nullptr) || read != size || memcmp(contents.data(), data, size) != 0)
+            throw std::runtime_error("Extracted helper does not match the embedded resource.");
+        return helperPath_;
     }
     std::uint32_t ReadPhysical(std::uint64_t address) const {
         std::uint32_t value{};
@@ -668,14 +712,128 @@ std::wstring DomainName(ClockDomain domain) {
     }
 }
 
+std::uint64_t FindEcamBaseInTable(const std::vector<std::uint8_t>& table, unsigned bus) {
+    if (bus > 255 || table.size() < 60 || (table.size() - 44) % 16 != 0)
+        throw std::runtime_error("The ACPI MCFG table is malformed.");
+    std::uint32_t declaredSize{};
+    memcpy(&declaredSize, table.data() + 4, sizeof(declaredSize));
+    if (memcmp(table.data(), "MCFG", 4) != 0 || declaredSize != table.size())
+        throw std::runtime_error("The ACPI MCFG table has an invalid header.");
+    std::optional<std::uint64_t> found;
+    for (std::size_t offset = 44; offset + 16 <= table.size(); offset += 16) {
+        std::uint64_t base{}; std::uint16_t segment{};
+        memcpy(&base, table.data() + offset, sizeof(base));
+        memcpy(&segment, table.data() + offset + 8, sizeof(segment));
+        const auto first = table[offset + 10], last = table[offset + 11];
+        if (segment != 0 || first > bus || bus > last) continue;
+        if (!base || (base & ((1ULL << 20) - 1)) != 0 || found || base > UINT64_MAX - (static_cast<std::uint64_t>(bus) << 20) - 0xfffff)
+            throw std::runtime_error("The ACPI MCFG entry is invalid or ambiguous.");
+        found = base;
+    }
+    if (!found) throw std::runtime_error("No PCI segment-0 MCFG entry covers the selected GPU bus.");
+    return *found;
+}
+
+std::vector<std::wstring> ApplyClockRequests(const SmuSnapshot& snapshot, const std::vector<ClockRequest>& requests, const SmuClockSend& send) {
+    for (const auto& request : requests) {
+        if (request.domain != ClockDomain::Gfx && request.domain != ClockDomain::Fclk && request.domain != ClockDomain::Soc)
+            throw std::runtime_error("This GUI does not control the requested clock domain.");
+        const auto limits = request.domain == ClockDomain::Gfx ? snapshot.gfx : request.domain == ClockDomain::Fclk ? snapshot.fclk : snapshot.soc;
+        ValidateClockRequest(request, limits);
+    }
+    std::vector<std::wstring> result;
+    std::vector<ClockDomain> touched;
+    try {
+        for (const auto& request : requests) {
+            if (!request.minimum && !request.maximum && !request.releaseMaximum) continue;
+            if (std::find(touched.begin(), touched.end(), request.domain) == touched.end()) touched.push_back(request.domain);
+            if (request.releaseMaximum) {
+                send(request.domain, true, 0xffff);
+                result.push_back(DomainName(request.domain) + L" soft maximum automatic [SMU OK]");
+            } else if (request.maximum) {
+                send(request.domain, true, *request.maximum + (request.domain == ClockDomain::Fclk ? 1 : 0));
+                result.push_back(DomainName(request.domain) + L" max " + Number(*request.maximum) + L" MHz [SMU OK]");
+            }
+            if (request.minimum) {
+                send(request.domain, false, *request.minimum);
+                result.push_back(DomainName(request.domain) + L" min " + Number(*request.minimum) + L" MHz [SMU OK]");
+            }
+        }
+    } catch (const std::exception& error) {
+        result.push_back(L"SMU apply failed; attempting recovery to the previously read DPM bounds. Previous soft limits are not restored.");
+        RecoverClockDomains(snapshot, touched, send, result);
+        throw SmuApplyError(error.what(), std::move(result));
+    }
+    if (result.empty()) result.emplace_back(L"No enabled clock ranges to apply.");
+    return result;
+}
+
+std::vector<std::wstring> ResetClockDomains(const SmuSnapshot& snapshot, const SmuClockSend& send) {
+    std::vector<std::wstring> result;
+    std::vector<ClockDomain> touched;
+    try {
+        for (const auto domain : { ClockDomain::Gfx, ClockDomain::Fclk, ClockDomain::Soc }) {
+            touched.push_back(domain);
+            send(domain, true, 0xffff);
+            send(domain, false, 0);
+            result.push_back(DomainName(domain) + L" automatic [SMU OK]");
+        }
+    } catch (const std::exception& error) {
+        result.push_back(L"SMU reset failed; attempting recovery to the previously read DPM bounds. Previous soft limits are not restored.");
+        RecoverClockDomains(snapshot, touched, send, result);
+        throw SmuApplyError(error.what(), std::move(result));
+    }
+    return result;
+}
+
+void RecoverClockDomains(const SmuSnapshot& snapshot, const std::vector<ClockDomain>& touched,
+    const std::function<void(ClockDomain, bool, int)>& send, std::vector<std::wstring>& diagnostics) {
+    for (const auto domain : touched) {
+        const ClockLimits limits = domain == ClockDomain::Gfx ? snapshot.gfx :
+            domain == ClockDomain::Fclk ? snapshot.fclk : snapshot.soc;
+        for (const bool maximum : { true, false }) {
+            const int frequency = maximum ? limits.maximum : limits.minimum;
+            const auto label = DomainName(domain) + (maximum ? L" recovery max " : L" recovery min ") + std::to_wstring(frequency) + L" MHz";
+            try {
+                if (frequency < 0 || frequency > 65534 || (maximum && domain == ClockDomain::Fclk && frequency >= 65534))
+                    throw std::runtime_error("DPM limit cannot be encoded safely.");
+                send(domain, maximum, frequency + (maximum && domain == ClockDomain::Fclk ? 1 : 0));
+                diagnostics.push_back(label + L" [command accepted; effective limit unverified]");
+            } catch (const std::exception& error) {
+                diagnostics.push_back(label + L" [failed: " + Wide(error.what()) + L"]");
+            }
+        }
+    }
+}
+
+std::vector<std::wstring> VerifyAdlxRequest(const AdlxSnapshot& actual, const AdlxRequest& request, const FanRequest& fan) {
+    std::vector<std::wstring> failures;
+    const auto check = [&](const std::optional<int>& requested, const TuningValue& value, const wchar_t* name) {
+        if (requested && (!value.available || value.value != *requested)) failures.emplace_back(name);
+    };
+    check(request.gfxMax, actual.gfxMax, L"GFX offset");
+    check(request.voltage, actual.voltage, L"Voltage");
+    check(request.vramMax, actual.vramMax, L"VRAM clock");
+    check(request.memoryTiming, actual.memoryTiming, L"Memory timing");
+    check(request.powerLimit, actual.powerLimit, L"Power limit");
+    check(fan.minSpeed, actual.fan.minSpeed, L"Minimum fan speed");
+    if (fan.curve && (!actual.fan.available || actual.fan.curve != *fan.curve)) failures.emplace_back(L"Fan curve");
+    if (fan.zeroRpm && (!actual.fan.zeroRpmSupported || actual.fan.zeroRpm != *fan.zeroRpm)) failures.emplace_back(L"Zero RPM");
+    return failures;
+}
+
 void ValidateClockRequest(const ClockRequest& request, ClockLimits limits) {
     if (request.releaseMaximum && (request.domain != ClockDomain::Gfx || request.maximum))
         throw std::runtime_error("Only the linked GFX extension may release its soft maximum; it must not include a numeric maximum.");
     for (const auto value : { request.minimum,request.maximum }) {
+        if (value && (*value < 0 || *value > 65534))
+            throw std::runtime_error("SMU clock value cannot be encoded without using a reserved value.");
         if (value && (*value < limits.minimum || *value > limits.maximum))
             throw std::runtime_error(Narrow(DomainName(request.domain) + L" " + Number(*value) + L" MHz is outside the live DPM range " +
                 Number(limits.minimum) + L"–" + Number(limits.maximum) + L" MHz."));
     }
+    if (request.domain == ClockDomain::Fclk && request.maximum && *request.maximum >= 65534)
+        throw std::runtime_error("FCLK maximum cannot be encoded safely with the required offset.");
     if (request.minimum && request.maximum && *request.minimum > *request.maximum)
         throw std::runtime_error(Narrow(DomainName(request.domain) + L" minimum cannot exceed its maximum."));
 }
@@ -751,7 +909,7 @@ GfxLinkedPlan PlanLinkedGfx(int target, int currentOffset, ClockLimits native, R
     if (requestedOffset > offsetRange.maximum)
         throw std::runtime_error("GFX maximum exceeds the ADLX offset range.");
     const int roundedSteps = (requestedOffset + step / 2) / step;
-    const int snappedOffset = std::min(maxOffset, roundedSteps * step);
+    const int snappedOffset = std::min(maxOffset, std::max(1, roundedSteps) * step);
     if (snappedOffset <= 0 || currentOffset > offsetRange.maximum || currentOffset < offsetRange.minimum)
         throw std::runtime_error("GFX maximum is outside the linked range or ADLX offset step.");
     const int effectiveTarget = native.maximum + snappedOffset;

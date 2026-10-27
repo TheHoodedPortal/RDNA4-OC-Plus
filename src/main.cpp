@@ -162,6 +162,8 @@ struct BackendResult {
     std::vector<std::wstring> diagnostics;
     std::wstring error;
     bool smuApplied{}, adlxApplied{};
+    std::optional<rdna::AdlxRequest> verifyDriver;
+    std::optional<rdna::FanRequest> verifyFan;
 };
 struct EditBinding { struct App* app{}; int index{}; WNDPROC original{}; };
 
@@ -279,6 +281,7 @@ void ConfigureSlider(SliderState& slider,int minimum,int maximum,int value,int s
     slider.scaleMinimum=minimum;slider.scaleMaximum=maximum;
     if(!slider.available){slider.invalid=false;return;}
     if(!keep){slider.value=std::clamp(value,minimum,maximum);slider.baseline=slider.value;slider.automatic=true;slider.baselineAutomatic=true;}
+    else if(!slider.direct){slider.baseline=std::clamp(value,minimum,maximum);}
     slider.invalid=slider.value<minimum||slider.value>maximum;
 }
 void ConfigureClockGroup(App& app,ClockGroup& group,rdna::ClockLimits limits,bool preserve) {
@@ -296,7 +299,13 @@ void ConfigureGfxLink(App& app,bool preserve) {
     const auto& offset=app.driver[0];
     app.gfxLinked=offset.available&&offset.minimum<0&&offset.maximum>0&&(-offset.minimum)%std::max(1,offset.step)==0;
     auto& group=app.clocks[0];
-    app.gfxNative=rdna::RecoverGfxBaseLimits(group.dpm,app.adlxRead?app.gfxAppliedOffset:0);
+    try { app.gfxNative=rdna::RecoverGfxBaseLimits(group.dpm,app.adlxRead?app.gfxAppliedOffset:0); }
+    catch(const std::exception& ex){
+        app.gfxAvailable=false;app.gfxLinked=false;app.smuRead=false;
+        group.minimum.available=group.maximum.available=false;
+        app.diagnostics.push_back(L"GFX range readback: "+ErrorText(ex));
+        SetStatus(app,L"GFX range readback is inconsistent. Open Details.",kError);return;
+    }
     const int step=std::max(1,offset.step);
     const int maximumAlignedOffset=offset.minimum+((offset.maximum-offset.minimum)/step)*step;
     const int upper=app.gfxLinked?app.gfxNative.maximum+std::max(0,maximumAlignedOffset):app.gfxNative.maximum;
@@ -326,7 +335,7 @@ void ApplyFanReadback(App& app,const rdna::AdlxSnapshot::Fan& snapshot,bool pres
     } else app.minFanSpeed.available=false;
     app.minFanSpeed.direct=false;
 }
-void ApplyAdlxReadback(App& app,const rdna::AdlxSnapshot& snapshot,bool preserve,bool preserveFan=true) {
+void ApplyAdlxReadback(App& app,const rdna::AdlxSnapshot& snapshot,bool preserve,bool preserveFan=true,bool preserveClocks=false) {
     app.adlxRead=true;app.gpuName=snapshot.gpuName;app.diagnostics.push_back(L"ADLX "+snapshot.version+L" · "+snapshot.gpuName);
     app.gfxAppliedOffset=snapshot.gfxMax.available?snapshot.gfxMax.value:0;
     app.gfxOffsetRange=snapshot.gfxMax.available?std::optional<rdna::Range>(snapshot.gfxMax.range):std::nullopt;
@@ -342,9 +351,14 @@ void ApplyAdlxReadback(App& app,const rdna::AdlxSnapshot& snapshot,bool preserve
     configure(app.driver[0],snapshot.gfxMax);configure(app.driver[1],snapshot.voltage);
     configure(app.driver[2],snapshot.vramMax);configure(app.driver[3],snapshot.powerLimit);
     app.timingAvailable=snapshot.memoryTiming.available;
-    if(app.timingAvailable){app.timingValue=snapshot.memoryTiming.value!=0;if(!preserve||!app.timingStaged)app.timingBaseline=app.timingValue;}
+    if(app.timingAvailable){
+        const bool actual=snapshot.memoryTiming.value!=0;
+        app.timingBaseline=actual;
+        if(!preserve||!app.timingStaged)app.timingValue=actual;
+        app.timingStaged=app.timingValue!=app.timingBaseline;
+    }
     else {app.timingAvailable=false;app.timingStaged=false;}
-    ConfigureGfxLink(app,preserve);
+    ConfigureGfxLink(app,preserve||preserveClocks);
     ApplyFanReadback(app,snapshot.fan,preserveFan);
 }
 
@@ -355,6 +369,15 @@ template<class Work> void Launch(App& app,ResultKind kind,Work work) {
         try { work(result); }
         catch(const std::exception& ex){result.error=ErrorText(ex);}
         catch(...){result.error=L"Unknown hardware operation failure.";}
+        if(kind==ResultKind::Apply||kind==ResultKind::Reset||kind==ResultKind::FanReset){
+            try{result.adlx=rdna::ReadAdlx();}catch(const std::exception& ex){result.diagnostics.push_back(L"ADLX readback: "+ErrorText(ex));if(result.error.empty())result.error=L"Hardware changes could not be verified by ADLX readback.";}
+            if(kind!=ResultKind::FanReset)try{result.smu=rdna::ReadSmu();}catch(const std::exception& ex){result.diagnostics.push_back(L"SMU readback: "+ErrorText(ex));if(result.error.empty())result.error=L"Hardware changes could not be verified by SMU readback.";}
+            if(result.error.empty()&&result.adlx&&(result.verifyDriver||result.verifyFan)){
+                const auto failures=rdna::VerifyAdlxRequest(*result.adlx,result.verifyDriver.value_or(rdna::AdlxRequest{}),result.verifyFan.value_or(rdna::FanRequest{}));
+                for(const auto& field:failures)result.diagnostics.push_back(field+L": requested value did not match available ADLX readback.");
+                if(!failures.empty())result.error=L"One or more ADLX settings could not be verified. See Details.";
+            }
+        }
         HWND hwnd{};bool alive{};
         {std::scoped_lock lock(state->resultMutex);state->results.push_back(std::move(result));alive=state->alive;hwnd=state->hwnd;}
         if(alive&&hwnd)PostMessageW(hwnd,kResultMessage,0,0);
@@ -575,7 +598,7 @@ void DrawActionBar(App& app, float width, float y) {
         AddButton(app,right,y+6,dip,36,static_cast<int>(i+1));
         right-=8;
     }
-    const std::wstring state=pending?std::to_wstring(pending)+L" pending change"+(pending==1?L"":L"s"):app.readCompleted?L"No pending changes":L"Waiting for startup read.";
+    const std::wstring state=pending?std::to_wstring(pending)+L" pending change"+(pending==1?L"":L"s"):app.readCompleted?L"No pending changes":app.smuDone&&app.adlxDone?L"Startup read failed. Open Details.":L"Waiting for startup read.";
     g.Text(state,40,y,std::max(1.0F,right-44),48,pending?kInk:kMuted);
 }
 
@@ -630,12 +653,14 @@ void Render(App& app) {
 void StageSlider(App& app,SliderState& slider,int value) {
     value=std::clamp(value,slider.minimum,slider.maximum);
     value=slider.minimum+((value-slider.minimum)/std::max(1,slider.step))*std::max(1,slider.step);
-    slider.value=value;slider.automatic=false;slider.invalid=false;
     if(&slider==&app.clocks[0].maximum&&app.gfxLinked&&app.gfxOffsetRange&&value>app.gfxNative.maximum){
-        const auto plan=rdna::PlanLinkedGfx(value,app.driver[0].value,app.gfxNative,*app.gfxOffsetRange);
-        slider.value=plan.target;
-        if(plan.offset>app.driver[0].value){StageSlider(app,app.driver[0],plan.offset);app.gfxDraftLinked=true;}
+        try {
+            const auto plan=rdna::PlanLinkedGfx(value,app.driver[0].value,app.gfxNative,*app.gfxOffsetRange);
+            value=plan.target;
+            if(plan.offset>app.driver[0].value){StageSlider(app,app.driver[0],plan.offset);app.gfxDraftLinked=true;}
+        } catch(const std::exception& ex){slider.invalid=true;SetStatus(app,ErrorText(ex),kError);return;}
     }
+    slider.value=value;slider.automatic=false;slider.invalid=false;
 }
 void StageAt(App& app,SliderState& slider,float x) {
     const auto found=std::find_if(app.sliderHits.begin(),app.sliderHits.end(),[&](const HitRegion& h){return h.slider==&slider&&!h.field;});
@@ -674,6 +699,7 @@ bool ParseEditor(App& app,std::size_t index,bool accept) {
             slider->invalid=true;SetStatus(app,L"Value is outside the supported range or step.",kError);InvalidateRect(app.hwnd,nullptr,FALSE);return false;
         }
         StageSlider(app,*slider,static_cast<int>(value));
+        if(slider->invalid){InvalidateRect(app.hwnd,nullptr,FALSE);return false;}
     }else slider->invalid=false;
     app.editing=nullptr;ShowWindow(app.editControls[index],SW_HIDE);InvalidateRect(app.hwnd,nullptr,FALSE);return true;
 }
@@ -734,38 +760,96 @@ bool BuildRequests(App& app,std::vector<rdna::ClockRequest>& clocks,rdna::AdlxRe
     for(auto* s:AllSliders(app))if(s->invalid){SetStatus(app,L"Correct the highlighted value before applying.",kError);return false;}
     return true;
 }
+void RestoreFanBestEffort(const rdna::AdlxSnapshot::Fan& before,const rdna::FanRequest& attempted,BackendResult& result){
+    const auto restore=[&](const wchar_t* name,const rdna::FanRequest& request){
+        try{rdna::ApplyFan(request);result.diagnostics.push_back(std::wstring(name)+L" rollback requested; verify readback.");}
+        catch(const std::exception& ex){result.diagnostics.push_back(std::wstring(name)+L" rollback failed: "+ErrorText(ex));}
+    };
+    if(attempted.curve&&before.available){rdna::FanRequest request{};request.curve=before.curve;restore(L"Fan curve",request);}
+    if(attempted.minSpeed&&before.minSpeed.available){rdna::FanRequest request{};request.minSpeed=before.minSpeed.value;restore(L"Minimum fan speed",request);}
+    if(attempted.zeroRpm&&before.zeroRpmSupported){rdna::FanRequest request{};request.zeroRpm=before.zeroRpm;restore(L"Zero RPM",request);}
+}
 void StartApply(App& app){
-    std::vector<rdna::ClockRequest> clocks;rdna::AdlxRequest driver{};rdna::FanRequest fan{};if(!BuildRequests(app,clocks,driver,fan))return;
+    std::vector<rdna::ClockRequest> clocks;rdna::AdlxRequest driver{};rdna::FanRequest fan{};
+    try { if(!BuildRequests(app,clocks,driver,fan))return; }
+    catch(const std::exception& ex){SetStatus(app,ErrorText(ex),kError);return;}
     if(clocks.empty()&&!driver.gfxMax&&!driver.voltage&&!driver.vramMax&&!driver.memoryTiming&&!driver.powerLimit&&!fan.curve&&!fan.minSpeed&&!fan.zeroRpm)return;
     app.busy=true;SetStatus(app,L"Applying staged controls…");InvalidateRect(app.hwnd,nullptr,FALSE);
     Launch(app,ResultKind::Apply,[clocks=std::move(clocks),driver,fan](BackendResult& r){
-        if(driver.gfxMax||driver.voltage||driver.vramMax||driver.memoryTiming||driver.powerLimit){auto lines=rdna::ApplyAdlx(driver);r.diagnostics.insert(r.diagnostics.end(),lines.begin(),lines.end());r.adlxApplied=true;}
-        if(!clocks.empty()){auto lines=rdna::ApplySmu(clocks);r.diagnostics.insert(r.diagnostics.end(),lines.begin(),lines.end());r.smuApplied=true;}
-        if(fan.curve||fan.minSpeed||fan.zeroRpm){auto lines=rdna::ApplyFan(fan);r.diagnostics.insert(r.diagnostics.end(),lines.begin(),lines.end());}
-        try{r.adlx=rdna::ReadAdlx();}catch(const std::exception& ex){r.diagnostics.push_back(L"ADLX readback: "+ErrorText(ex));}
-        try{r.smu=rdna::ReadSmu();}catch(const std::exception& ex){r.diagnostics.push_back(L"SMU readback: "+ErrorText(ex));}
+        const auto before=rdna::ReadAdlx();
+        const auto validate=[](const std::optional<int>& value,const rdna::TuningValue& current,const char* name){
+            if(!value)return;
+            const auto& range=current.range;
+            if(!current.available||*value<range.minimum||*value>range.maximum||(*value-range.minimum)%std::max(1,range.step))
+                throw std::runtime_error(std::string(name)+" is unavailable or outside its current range/step.");
+        };
+        validate(driver.gfxMax,before.gfxMax,"GFX offset");validate(driver.voltage,before.voltage,"Voltage");
+        validate(driver.vramMax,before.vramMax,"VRAM");validate(driver.memoryTiming,before.memoryTiming,"Memory timing");
+        validate(driver.powerLimit,before.powerLimit,"Power limit");
+        if(fan.curve){if(!before.fan.available)throw std::runtime_error("Fan curve is unavailable.");rdna::ValidateFanCurve(*fan.curve,before.fan.speedRange,before.fan.temperatureRange);}
+        validate(fan.minSpeed,before.fan.minSpeed,"Minimum fan speed");
+        if(fan.zeroRpm&&!before.fan.zeroRpmSupported)throw std::runtime_error("Zero RPM is unavailable.");
+        bool adlxAttempted=false, smuAttempted=false, fanAttempted=false;
+        try {
+            if(driver.gfxMax||driver.voltage||driver.vramMax||driver.memoryTiming||driver.powerLimit){adlxAttempted=true;auto lines=rdna::ApplyAdlx(driver);r.diagnostics.insert(r.diagnostics.end(),lines.begin(),lines.end());r.adlxApplied=true;}
+            if(!clocks.empty()){smuAttempted=true;auto lines=rdna::ApplySmu(clocks);r.diagnostics.insert(r.diagnostics.end(),lines.begin(),lines.end());r.smuApplied=true;}
+            if(fan.curve||fan.minSpeed||fan.zeroRpm){fanAttempted=true;auto lines=rdna::ApplyFan(fan);r.diagnostics.insert(r.diagnostics.end(),lines.begin(),lines.end());}
+            r.verifyDriver=driver;r.verifyFan=fan;
+        } catch(const std::exception& ex) {
+            r.error=ErrorText(ex);
+            if(const auto* smuError=dynamic_cast<const rdna::SmuApplyError*>(&ex))
+                r.diagnostics.insert(r.diagnostics.end(),smuError->diagnostics.begin(),smuError->diagnostics.end());
+            if(fanAttempted)RestoreFanBestEffort(before.fan,fan,r);
+            if(adlxAttempted&&!smuAttempted){
+                // Restore each control independently so one failure does not skip others.
+                const auto restore=[&](rdna::AdlxRequest request){try{rdna::ApplyAdlx(request);}catch(const std::exception& rollback){r.diagnostics.push_back(L"ADLX rollback failed: "+ErrorText(rollback));}};
+                if(driver.gfxMax)restore({before.gfxMax.value,{},{},{},{}});
+                if(driver.voltage)restore({{},before.voltage.value,{},{},{}});
+                if(driver.vramMax)restore({{},{},before.vramMax.value,{},{}});
+                if(driver.memoryTiming)restore({{},{},{},before.memoryTiming.value,{}});
+                if(driver.powerLimit)restore({{},{},{},{},before.powerLimit.value});
+                r.diagnostics.push_back(L"ADLX rollback attempted; verify readback.");
+            }
+            if(smuAttempted)r.diagnostics.push_back(L"Previous SMU soft limits cannot be read or restored. ADLX values were not rolled back because they may be linked to those limits.");
+        }
     });
 }
 void StartFanReset(App& app) {
     if(MessageBoxW(app.hwnd,L"Restore the AMD driver’s default fan curve, minimum speed, and Zero RPM setting?",kWindowTitle,MB_OKCANCEL|MB_ICONWARNING)!=IDOK)return;
     app.busy=true;SetStatus(app,L"Restoring default fan settings…");InvalidateRect(app.hwnd,nullptr,FALSE);
     Launch(app,ResultKind::FanReset,[](BackendResult& r){
-        auto lines=rdna::ResetFanToDefault();r.diagnostics.insert(r.diagnostics.end(),lines.begin(),lines.end());
-        try{r.adlx=rdna::ReadAdlx();}catch(const std::exception& ex){r.diagnostics.push_back(L"ADLX readback: "+ErrorText(ex));}
+        const auto before=rdna::ReadAdlx().fan;
+        try { auto lines=rdna::ResetFanToDefault();r.diagnostics.insert(r.diagnostics.end(),lines.begin(),lines.end()); }
+        catch(const std::exception& ex){
+            r.error=ErrorText(ex);rdna::FanRequest attempted{};
+            if(before.available)attempted.curve=before.curve;
+            if(before.minSpeed.available)attempted.minSpeed=before.minSpeed.value;
+            if(before.zeroRpmSupported)attempted.zeroRpm=before.zeroRpm;
+            RestoreFanBestEffort(before,attempted,r);
+        }
     });
 }
 void StartReset(App& app){
-    if(MessageBoxW(app.hwnd,L"Reset GPU tuning to stock defaults? This immediately restores automatic SMU clock limits and supported neutral ADLX tuning values.",kWindowTitle,MB_OKCANCEL|MB_ICONWARNING)!=IDOK)return;
+    if(MessageBoxW(app.hwnd,L"Restore automatic SMU clock limits and supported neutral ADLX tuning values? VRAM frequency is not reset because its factory default is unavailable.",kWindowTitle,MB_OKCANCEL|MB_ICONWARNING)!=IDOK)return;
     app.busy=true;SetStatus(app,L"Resetting tuning to stock defaults…");InvalidateRect(app.hwnd,nullptr,FALSE);
     Launch(app,ResultKind::Reset,[](BackendResult& r){
         const auto current=rdna::ReadAdlx();
         auto neutral=[](const rdna::TuningValue& v)->std::optional<int>{const int step=std::max(1,v.range.step);return v.available&&v.range.minimum<=0&&v.range.maximum>=0&&(-v.range.minimum)%step==0?std::optional<int>(0):std::nullopt;};
-        rdna::AdlxRequest req{neutral(current.gfxMax),neutral(current.voltage),current.vramMax.available?std::optional<int>(current.vramMax.range.minimum):std::nullopt,
+        rdna::AdlxRequest req{neutral(current.gfxMax),neutral(current.voltage),std::nullopt,
             current.memoryTiming.available?std::optional<int>(0):std::nullopt,neutral(current.powerLimit)};
-        auto lines=rdna::ApplyAdlx(req);r.diagnostics.insert(r.diagnostics.end(),lines.begin(),lines.end());r.adlxApplied=true;
-        lines=rdna::RestoreSmuDefaults();r.diagnostics.insert(r.diagnostics.end(),lines.begin(),lines.end());r.smuApplied=true;
-        try{r.adlx=rdna::ReadAdlx();}catch(const std::exception& ex){r.diagnostics.push_back(L"ADLX readback: "+ErrorText(ex));}
-        try{r.smu=rdna::ReadSmu();}catch(const std::exception& ex){r.diagnostics.push_back(L"SMU readback: "+ErrorText(ex));}
+        try {
+            auto lines=rdna::ApplyAdlx(req);r.diagnostics.insert(r.diagnostics.end(),lines.begin(),lines.end());r.adlxApplied=true;
+        } catch(const std::exception& ex){
+            r.error=ErrorText(ex);
+            const auto restore=[&](rdna::AdlxRequest request){try{rdna::ApplyAdlx(request);}catch(const std::exception& rollback){r.diagnostics.push_back(L"ADLX rollback failed: "+ErrorText(rollback));}};
+            if(req.gfxMax)restore({current.gfxMax.value,{},{},{},{}});
+            if(req.voltage)restore({{},current.voltage.value,{},{},{}});
+            if(req.memoryTiming)restore({{},{},{},current.memoryTiming.value,{}});
+            if(req.powerLimit)restore({{},{},{},{},current.powerLimit.value});
+            r.diagnostics.push_back(L"ADLX rollback attempted; verify readback.");return;
+        }
+        try { auto lines=rdna::RestoreSmuDefaults();r.diagnostics.insert(r.diagnostics.end(),lines.begin(),lines.end());r.smuApplied=true;r.verifyDriver=req; }
+        catch(const std::exception& ex){r.error=ErrorText(ex);if(const auto* smuError=dynamic_cast<const rdna::SmuApplyError*>(&ex))r.diagnostics.insert(r.diagnostics.end(),smuError->diagnostics.begin(),smuError->diagnostics.end());r.diagnostics.push_back(L"Previous SMU soft limits cannot be read or restored.");}
     });
 }
 void DrainResults(App& app){
@@ -782,10 +866,14 @@ void DrainResults(App& app){
         if(result.kind==ResultKind::Adlx){app.adlxDone=true;if(result.adlx){ApplyAdlxReadback(app,*result.adlx,true);SetStatus(app,L"Driver controls loaded · finishing startup read…");}}
         if(result.kind==ResultKind::Apply||result.kind==ResultKind::Reset||result.kind==ResultKind::FanReset){
             if(result.smu)ApplySmuReadback(app,*result.smu,result.kind==ResultKind::Apply);
-            if(result.adlx)ApplyAdlxReadback(app,*result.adlx,result.kind!=ResultKind::Reset,result.kind!=ResultKind::FanReset);
+            if(result.adlx)ApplyAdlxReadback(app,*result.adlx,
+                result.kind==ResultKind::FanReset||!result.error.empty(),
+                result.kind==ResultKind::Reset||!result.error.empty(),
+                result.kind==ResultKind::Apply||result.kind==ResultKind::FanReset||!result.error.empty());
             if(!result.error.size()&&result.kind==ResultKind::Apply){
-                for(auto* s:AllSliders(app))if(s->Staged()){s->baseline=s->value;s->baselineAutomatic=s->automatic;}
-                app.timingBaseline=app.timingValue;app.timingStaged=false;
+                // SMU readback exposes DPM limits, not the current soft limits. Keep
+                // staged clock requests until they can actually be verified.
+                app.timingStaged=false;
             }
             if(!result.error.size()&&result.kind==ResultKind::Reset){
                 for(auto* s:AllSliders(app))if(s!=&app.minFanSpeed){s->value=s->baseline;s->automatic=s->baselineAutomatic;s->invalid=false;}
@@ -796,10 +884,15 @@ void DrainResults(App& app){
                 if(app.minFanSpeed.available)app.minFanSpeed.baseline=app.minFanSpeed.value;
             }
             app.gfxDraftLinked=false;app.busy=false;
-            if(result.error.empty())SetStatus(app,result.kind==ResultKind::Reset?L"Tuning returned to stock defaults.":result.kind==ResultKind::FanReset?L"Fan settings returned to AMD defaults.":L"Changes applied and hardware readback refreshed.");
+            if(result.error.empty())SetStatus(app,result.kind==ResultKind::Reset?L"Neutral ADLX settings verified; SMU limits unverified; VRAM unchanged.":result.kind==ResultKind::FanReset?L"Fan reset commands sent; check the driver readback.":L"Changes sent. ADLX readback refreshed; SMU soft limits are unverified.");
         }
         app.readCompleted=app.smuRead||app.adlxRead;
-        if((result.kind==ResultKind::Smu||result.kind==ResultKind::Adlx)&&app.smuDone&&app.adlxDone){app.busy=false;app.readCompleted=app.smuRead||app.adlxRead;SetStatus(app,app.readCompleted?L"Readback updated.":L"Hardware read failed. Open Details for diagnostics.",app.readCompleted?kMuted:kError);}
+        if((result.kind==ResultKind::Smu||result.kind==ResultKind::Adlx)&&app.smuDone&&app.adlxDone){
+            app.busy=false;app.readCompleted=app.smuRead||app.adlxRead;
+            if(app.smuRead&&app.adlxRead)SetStatus(app,L"Readback updated.");
+            else if(app.readCompleted)SetStatus(app,L"Some hardware reads failed. Open Details for diagnostics.",kError);
+            else SetStatus(app,L"Hardware reads failed. Open Details for diagnostics.",kError);
+        }
     }
     InvalidateRect(app.hwnd,nullptr,FALSE);
 }

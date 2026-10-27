@@ -3,6 +3,9 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <stdexcept>
+#include <functional>
+#include <utility>
 #include <vector>
 
 namespace rdna {
@@ -11,12 +14,26 @@ enum class ClockDomain : std::uint16_t { Gfx = 0, Soc = 1, Uclk = 2, Fclk = 3 };
 
 struct ClockLimits { int minimum{}; int maximum{}; };
 struct SmuSnapshot { std::wstring backend; ClockLimits gfx, fclk, soc; };
+// A failed write can still have taken effect. Recovery is attempted for each
+// domain whose first command was sent, including the command that failed.
+struct SmuApplyError : std::runtime_error {
+    std::vector<std::wstring> diagnostics;
+    SmuApplyError(const std::string& message, std::vector<std::wstring> details)
+        : std::runtime_error(message), diagnostics(std::move(details)) {}
+};
+void RecoverClockDomains(const SmuSnapshot& snapshot, const std::vector<ClockDomain>& touched,
+    const std::function<void(ClockDomain, bool, int)>& send, std::vector<std::wstring>& diagnostics);
+
 struct ClockRequest {
     ClockDomain domain{};
     std::optional<int> minimum;
     std::optional<int> maximum;
     bool releaseMaximum{};
 };
+
+using SmuClockSend = std::function<void(ClockDomain, bool, int)>;
+std::vector<std::wstring> ApplyClockRequests(const SmuSnapshot& snapshot, const std::vector<ClockRequest>& requests, const SmuClockSend& send);
+std::vector<std::wstring> ResetClockDomains(const SmuSnapshot& snapshot, const SmuClockSend& send);
 
 struct Range { int minimum{}; int maximum{}; int step{ 1 }; };
 struct TuningValue {
@@ -45,6 +62,8 @@ struct FanRequest {
     std::optional<int> minSpeed;
     std::optional<std::vector<AdlxSnapshot::FanPoint>> curve;
 };
+// Returns fields that could not be read back or differ from the request.
+std::vector<std::wstring> VerifyAdlxRequest(const AdlxSnapshot& actual, const AdlxRequest& request, const FanRequest& fan);
 struct GfxLinkedPlan { int target{}; std::optional<int> softMaximum; bool releaseMaximum{}; int offset{}; };
 
 std::wstring DomainName(ClockDomain domain);
@@ -53,6 +72,7 @@ SmuSnapshot ReadSmu();
 std::vector<std::wstring> ApplySmu(const std::vector<ClockRequest>& requests);
 std::vector<std::wstring> RestoreSmuDefaults();
 void ValidateClockRequest(const ClockRequest& request, ClockLimits limits);
+std::uint64_t FindEcamBaseInTable(const std::vector<std::uint8_t>& table, unsigned bus);
 
 AdlxSnapshot ReadAdlx();
 std::vector<std::wstring> ApplyAdlx(const AdlxRequest& request);
